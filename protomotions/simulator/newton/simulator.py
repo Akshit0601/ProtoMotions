@@ -265,6 +265,7 @@ class NewtonSimulator(Simulator):
             builder.add_ground_plane(cfg=ground_cfg)
         else:
             builder.add_ground_plane()
+        self._add_static_scene_boxes(builder)
 
         self.model = builder.finalize()
         self.model.set_gravity((0.0, 0.0, -9.81))
@@ -279,6 +280,49 @@ class NewtonSimulator(Simulator):
         num_proj = self._proj_config.num_projectiles
         self._proj_q_stride = self._proj_jq_offset + num_proj * 7
         self._proj_qd_stride = self._proj_jqd_offset + num_proj * 6
+
+    def _add_static_scene_boxes(self, builder) -> None:
+        """Add the scene library's fixed boxes as static world shapes.
+
+        Each env's scene is placed at its scene offset, as the other backends
+        do. Only fixed (``fix_base_link``) static box primitives are supported:
+        they collide and render, but have no object state (the object root
+        state stays empty). Any other scene object is refused.
+        """
+        if self.scene_lib.num_scenes() == 0:
+            return
+        from protomotions.components.scene_lib import BoxSceneObject
+
+        friction = (
+            self.terrain.sim_config.static_friction if self.terrain is not None else 1.0
+        )
+        for env_id, scene in enumerate(self.scene_lib.scenes):
+            offset_x, offset_y = self.scene_lib.scene_offsets[env_id]
+            for obj in scene.objects:
+                if (
+                    not isinstance(obj, BoxSceneObject)
+                    or not obj.options.fix_base_link
+                    or obj.has_motion()
+                ):
+                    raise NotImplementedError(
+                        "Newton supports only fixed, static box scene objects, got "
+                        f"{type(obj).__name__}"
+                    )
+                x, y, z = (float(v) for v in obj.translation.reshape(-1)[:3])
+                rot = tuple(float(v) for v in obj.rotation.reshape(-1)[:4])  # xyzw
+                mu = obj.options.static_friction
+                cfg = newton.ModelBuilder.ShapeConfig(
+                    mu=friction if mu is None else mu,
+                    restitution=obj.options.restitution or 0.0,
+                )
+                builder.add_shape_box(
+                    body=-1,
+                    xform=wp.transform((offset_x + x, offset_y + y, z), rot),
+                    hx=obj.width / 2,
+                    hy=obj.depth / 2,
+                    hz=obj.height / 2,
+                    cfg=cfg,
+                )
 
     def _zero_passive_forces(self) -> None:
         """Zero out MuJoCo passive stiffness/damping loaded from MJCF.
