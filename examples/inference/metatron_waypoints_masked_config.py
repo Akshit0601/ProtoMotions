@@ -51,15 +51,15 @@ class PathParts:
     #               (5.7, 1.3), (6.3, 2.1), (6.7, 3.0), (6.9, 4.0), (7.0, 5.0))
     # Original:    ((2.0, 0.0), (4.0, 1.5), (5.0, 4.0), (3.5, 6.0), (1.0, 6.5))
     waypoints: Tuple[Tuple[float, float], ...] = (
-        (1.00, 0.00),
-        (2.24, 0.00),
-        (3.77, 0.15),
-        (5.65, 0.53),
-        (7.82, 1.49),
-        (10.18, 3.26),
-        (12.37, 6.19),
-        (14.22, 10.34),
-        (15.33, 15.87),
+        # (1.00, 0.00),
+        # (2.24, 0.00),
+        # (3.77, 0.15),
+        # (5.65, 0.53),
+        # (7.82, 1.49),
+        # (10.18, 3.26),
+        # (12.37, 6.19),
+        # (14.22, 10.34),
+        # (15.33, 15.87),
         (16.02, 22.83),
     )
     frame: str = "robot"  # robot | world
@@ -132,7 +132,7 @@ class StyleParts:
       auto - run when PATH_SPEED >= 1.6 m/s, else walk
     """
 
-    preset: str = "off"
+    preset: str = "walk"
     velocity: bool = True  # include the clip's body velocities (they carry its speed)
 
     def validate(self):
@@ -178,7 +178,7 @@ class SceneParts:
     enabled: bool = True
     observe: bool = True  # False: the scene-box tokens stay empty (baseline)
     max_observed: int = 2  # boxes shown at once, 1 or 2 (the model's capacity)
-    sense_radius: float = 2.0  # m from the pelvis (XY) to a box's nearest side
+    sense_radius: float = 3.0  # m from the pelvis (XY) to a box's nearest side
 
     # Explicit boxes, (x, y, width_x, depth_y, height) in meters. When empty,
     # ``count`` random boxes are generated with the settings below.
@@ -187,7 +187,7 @@ class SceneParts:
     count: int = 7
     seed: int = 0  # same seed + same path = same clutter
     size_xy: Tuple[float, float] = (0.5, 0.5)  # width and depth range, m
-    height: Tuple[float, float] = (0.2, 0.2)  # m (0.1 = a step, 1.0 = waist-high wall)
+    height: Tuple[float, float] = (1.0, 1.0)  # m (0.1 = a step, 1.0 = waist-high wall)
     spread: float = 0.3  # m: random boxes sit within this of the path (a corridor)
     start_clearance: float = 1.0  # m kept free around the start
     # m kept free on either side of the path (start -> waypoints). 0 = boxes

@@ -45,9 +45,11 @@ FACE_PATH are replaced by the goal-parts config.
 from dataclasses import dataclass, field
 
 import logging
+import os
 
 import torch
 
+from examples.inference import metatron_grid_probe as grid_probe
 from examples.inference import metatron_scene_clutter as scene_clutter
 from examples.inference import metatron_waypoints as waypoints
 from examples.inference.metatron_waypoints import (
@@ -134,6 +136,9 @@ class MaskedWaypointControl(WaypointPathControl):
                 trace.arrow_every_seconds,
                 boxes,
             )
+        self.probe = None
+        if inputs.headless and os.environ.get("GRID_RESULT"):
+            self.probe = grid_probe.GridProbe(self)
 
     # ------------------------------------------------------------- trace
 
@@ -148,6 +153,8 @@ class MaskedWaypointControl(WaypointPathControl):
 
     def advance(self, state):
         logging_out = super().advance(state)
+        if self.probe is not None:
+            self.probe.step()
         if self.tracer is not None:
             active = self._active_env()
             forward = semantic_forward_xy(
@@ -287,5 +294,6 @@ class MaskedWaypointControl(WaypointPathControl):
 def apply_inference_overrides(configs, args) -> None:
     waypoints.apply_inference_overrides(configs, args, config_cls=MaskedWaypointControlConfig)
     parts = configs.env.control_components["masked_mimic"].parts
+    grid_probe.apply_overrides(parts)
     parts.validate()
     scene_clutter.install(configs, parts.scene, parts.path.waypoints, args.num_envs)
