@@ -109,7 +109,7 @@ class WorldGoalParts:
 class LocalGoalParts:
     """Local (posture) stream: one torso goal per visible waypoint slot."""
 
-    enabled: bool = True  # False: all 5 local slots off (get-up still uses them)
+    enabled: bool = False  # False: all 5 local slots off (get-up still uses them)
     torso_height: bool = True  # torso at standing height above the lowest body
     torso_rotation: bool = True  # torso level (no lean); heading is never in this stream
     time_offset: bool = True  # False: the "seconds until deadline" input reads 0
@@ -132,7 +132,7 @@ class StyleParts:
       auto - run when PATH_SPEED >= 1.6 m/s, else walk
     """
 
-    preset: str = "walk"
+    preset: str = "off"
     velocity: bool = True  # include the clip's body velocities (they carry its speed)
 
     def validate(self):
@@ -184,10 +184,10 @@ class SceneParts:
     # ``count`` random boxes are generated with the settings below.
     boxes: Tuple[Tuple[float, float, float, float, float], ...] = ()
 
-    count: int = 7
+    count: int = 2
     seed: int = 0  # same seed + same path = same clutter
-    size_xy: Tuple[float, float] = (0.5, 0.5)  # width and depth range, m
-    height: Tuple[float, float] = (1.0, 1.0)  # m (0.1 = a step, 1.0 = waist-high wall)
+    size_xy: Tuple[float, float] = (0.75, 0.75)  # width and depth range, m
+    height: Tuple[float, float] = (0.2, 0.2)  # m (0.1 = a step, 1.0 = waist-high wall)
     spread: float = 0.3  # m: random boxes sit within this of the path (a corridor)
     start_clearance: float = 1.0  # m kept free around the start
     # m kept free on either side of the path (start -> waypoints). 0 = boxes
@@ -221,7 +221,7 @@ class TraceParts:
     trajectory coloured by time, heading arrows, the waypoints and any scene
     boxes. Rewritten every ``save_every_seconds`` and at the end of the run."""
 
-    output: Optional[str] = "trajectories/path_trace_obs.png"  # None = no trace
+    output: Optional[str] = "trajectories/path_trace_no_obs-1.png"  # None = no trace
     save_every_seconds: float = 2.0
     arrow_every_seconds: float = 1.0  # heading arrow spacing along the trace
 

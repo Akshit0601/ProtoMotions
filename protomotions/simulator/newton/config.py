@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import dataclass, field
+from typing import Dict, Optional
 from protomotions.simulator.base_simulator.config import SimParams, SimulatorConfig
 
 
@@ -58,3 +59,13 @@ class NewtonSimulatorConfig(SimulatorConfig):
     _target_: str = "protomotions.simulator.newton.simulator.NewtonSimulator"
     sim: NewtonSimParams = field(default_factory=NewtonSimParams)  # Override sim type
     w_last: bool = True  # Newton uses xyzw quaternions
+    # Physics-only joints. ``asset_override`` (relative to the robot's asset
+    # root) is loaded in place of the robot's MJCF: it must contain every body
+    # and joint of the robot config, and may add more (e.g. g1_dex3_markers.xml:
+    # G1 + Dex3 fingers). The extra ("hidden") joints are invisible to the env
+    # and the policy: PD-held at targets set through set_hidden_joint_targets
+    # (zero until then), with gains from ``hidden_joint_control`` (regex on the
+    # joint name -> stiffness / damping / armature / effort_limit /
+    # velocity_limit). Built-in PD only.
+    asset_override: Optional[str] = None
+    hidden_joint_control: Dict[str, Dict[str, float]] = field(default_factory=dict)

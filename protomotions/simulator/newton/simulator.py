@@ -1,10 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import re
+from tempfile import TemporaryDirectory
+
 import torch
 import numpy as np
 from typing import Dict, Optional, Tuple
 
+from protomotions.assets import resolve_asset_root
+from protomotions.simulator.base_simulator.robot_mass_properties import (
+    prepare_robot_mjcf,
+)
 from protomotions.simulator.base_simulator.simulator import (
     Simulator,
     convert_linear_velocity_reference,
@@ -209,7 +216,7 @@ class NewtonSimulator(Simulator):
         Follows the Newton G1 example pattern: configure joint properties
         on the builder BEFORE finalize, then use replicate() for multi-env.
         """
-        asset_path = self._get_robot_asset_path()
+        asset_path = self._newton_robot_asset_path()
 
         print(f"Loading robot from: {asset_path}")
 
@@ -228,8 +235,14 @@ class NewtonSimulator(Simulator):
             enable_self_collisions=self.robot_config.asset.self_collisions,
         )
 
+        # The robot's own joint_q / joint_qd sizes (any hidden joints included),
+        # before projectiles are added to the same builder.
+        self._robot_q_count = self.robot.joint_coord_count
+        self._robot_qd_count = self.robot.joint_dof_count
+
         # 3. Set per-DOF joint properties ON THE BUILDER (before finalize)
         self._configure_builder_joint_properties()
+        self._configure_hidden_joints()
 
         self.robot.articulation_label = ["robot"]
         self.robot.approximate_meshes("convex_hull")
@@ -253,9 +266,24 @@ class NewtonSimulator(Simulator):
             body = self.robot.add_body(xform=xform)
             self.robot.add_shape_box(body=body, hx=s, hy=s, hz=s, cfg=shape_cfg)
 
-        # 6. Replicate into worlds with ground plane
+        # 6. Replicate into worlds with ground plane. Dynamic scene objects
+        # differ per env (shape, size, mass), so those worlds are built one
+        # by one: the robot (with its projectiles), then that env's objects.
         builder = newton.ModelBuilder()
-        builder.replicate(self.robot, self.num_envs)
+        dynamic_objects = self._dynamic_scene_objects()
+        self._num_dynamic_objects = (
+            0 if dynamic_objects is None else len(dynamic_objects[0])
+        )
+        if dynamic_objects is None:
+            builder.replicate(self.robot, self.num_envs)
+        else:
+            for env_id, objects in enumerate(dynamic_objects):
+                builder.begin_world()
+                builder.add_builder(self.robot)
+                offset = self.scene_lib.scene_offsets[env_id]
+                for index, obj in enumerate(objects):
+                    self._add_dynamic_scene_object(builder, obj, offset, index)
+                builder.end_world()
 
         if self.terrain is not None:
             ground_cfg = newton.ModelBuilder.ShapeConfig(
@@ -265,21 +293,301 @@ class NewtonSimulator(Simulator):
             builder.add_ground_plane(cfg=ground_cfg)
         else:
             builder.add_ground_plane()
-        self._add_static_scene_boxes(builder)
+        if dynamic_objects is None:
+            self._add_static_scene_boxes(builder)
 
         self.model = builder.finalize()
         self.model.set_gravity((0.0, 0.0, -9.81))
 
         # Compute projectile joint_q/joint_qd offsets per world.
         # Per-world joint_q layout:
-        #   [robot_free(7), robot_dofs(N), proj_0_free(7), ..., proj_{P-1}_free(7)]
-        num_dofs = self.robot_config.number_of_actions
-        is_floating = not self.robot_config.asset.fix_base_link
-        self._proj_jq_offset = (7 if is_floating else 0) + num_dofs
-        self._proj_jqd_offset = (6 if is_floating else 0) + num_dofs
+        #   [robot_free(7), robot_dofs(N, hidden joints included),
+        #    proj_0_free(7), ..., proj_{P-1}_free(7),
+        #    object_0_free(7), ..., object_{O-1}_free(7)]
+        # The strides are per world (every world has the same layout).
+        self._proj_jq_offset = self._robot_q_count
+        self._proj_jqd_offset = self._robot_qd_count
         num_proj = self._proj_config.num_projectiles
-        self._proj_q_stride = self._proj_jq_offset + num_proj * 7
-        self._proj_qd_stride = self._proj_jqd_offset + num_proj * 6
+        self._obj_jq_offset = self._proj_jq_offset + num_proj * 7
+        self._obj_jqd_offset = self._proj_jqd_offset + num_proj * 6
+        num_obj = self._num_dynamic_objects
+        self._proj_q_stride = self._obj_jq_offset + num_obj * 7
+        self._proj_qd_stride = self._obj_jqd_offset + num_obj * 6
+        if self.model.joint_coord_count != self.num_envs * self._proj_q_stride:
+            raise RuntimeError(
+                f"Newton joint_q has {self.model.joint_coord_count} entries, expected "
+                f"{self.num_envs} worlds x {self._proj_q_stride}"
+            )
+
+    def _newton_robot_asset_path(self) -> str:
+        """The robot MJCF, or ``config.asset_override`` (hidden joints)."""
+        override = getattr(self.config, "asset_override", None)
+        if not override:
+            return self._get_robot_asset_path()
+        path = resolve_asset_root(self.robot_config.asset.asset_root) / override
+        self._override_asset_directory = TemporaryDirectory(
+            prefix="protomotions-robot-"
+        )
+        return prepare_robot_mjcf(path, self._override_asset_directory.name)
+
+    def _configure_hidden_joints(self) -> None:
+        """Find the asset's joints the robot config lacks; set their PD gains.
+
+        Every one must be a single-DOF joint with gains in
+        ``config.hidden_joint_control``. Their builder joint_q / joint_qd
+        indices (per world) are kept for the target and reset writes.
+        """
+        known = set(self._dof_names)
+        names, q_index, qd_index = [], [], []
+        for joint, label in enumerate(self.robot.joint_label):
+            short = label.rsplit("/", 1)[-1]
+            if short in known or short in self._newton_dof_names:
+                continue  # a robot-config joint (scalar or compound label)
+            dofs = sum(self.robot.joint_dof_dim[joint])
+            if dofs == 0 or self.robot.joint_type[joint] == newton.JointType.FREE:
+                continue  # fixed joints, the floating root
+            if dofs != 1:
+                raise ValueError(f"hidden joint {short!r} must have one DOF")
+            names.append(short)
+            q_index.append(self.robot.joint_q_start[joint])
+            qd_index.append(self.robot.joint_qd_start[joint])
+        self.hidden_joint_names = names
+        if not names:
+            self._hidden_q_index = self._hidden_qd_index = None
+            return
+        if self.control_type != ControlType.BUILT_IN_PD:
+            raise ValueError("hidden joints need ControlType.BUILT_IN_PD")
+        control = getattr(self.config, "hidden_joint_control", None) or {}
+        for name, joint_index in zip(names, qd_index):
+            matches = [v for k, v in control.items() if re.fullmatch(k, name)]
+            if not matches:
+                raise ValueError(
+                    f"hidden joint {name!r} (in the asset, not the robot config) "
+                    "has no gains in simulator.hidden_joint_control"
+                )
+            info = matches[0]
+            self.robot.joint_target_ke[joint_index] = float(info["stiffness"])
+            self.robot.joint_target_kd[joint_index] = float(info["damping"])
+            self.robot.joint_target_mode[joint_index] = int(JointTargetMode.POSITION)
+            for key, attr in (
+                ("armature", "joint_armature"),
+                ("effort_limit", "joint_effort_limit"),
+                ("velocity_limit", "joint_velocity_limit"),
+                ("friction", "joint_friction"),
+            ):
+                if info.get(key) is not None:
+                    getattr(self.robot, attr)[joint_index] = float(info[key])
+        self._hidden_q_index = torch.tensor(q_index, device=self.device)
+        self._hidden_qd_index = torch.tensor(qd_index, device=self.device)
+        self._hidden_targets = torch.zeros(
+            self.num_envs, len(names), device=self.device
+        )
+        print(f"[INFO] Newton hidden joints ({len(names)}): PD-held, not observed")
+
+    def _hidden_flat(self, index, stride, env_ids):
+        rows = torch.arange(self.num_envs, device=self.device)
+        if env_ids is not None:
+            rows = rows[env_ids]
+        return (rows[:, None] * stride + index[None, :]).flatten()
+
+    def set_hidden_joint_targets(self, targets, env_ids=None) -> None:
+        """PD targets of the hidden joints: [H], or [len(env_ids) | E, H]
+        in ``hidden_joint_names`` order. They persist until set again."""
+        if self._hidden_qd_index is None:
+            raise RuntimeError("no hidden joints (simulator.asset_override)")
+        rows = slice(None) if env_ids is None else env_ids
+        self._hidden_targets[rows] = torch.as_tensor(
+            targets, dtype=torch.float, device=self.device
+        )
+        self._write_hidden_targets()
+
+    def _write_hidden_targets(self) -> None:
+        if self._hidden_qd_index is None:
+            return
+        flat = self._hidden_flat(self._hidden_qd_index, self._proj_qd_stride, None)
+        wp.to_torch(self.control.joint_target_pos)[flat] = self._hidden_targets.flatten()
+
+    def _reset_hidden_joints(self, env_ids) -> None:
+        """Reset worlds' hidden joints to their targets, at rest."""
+        if self._hidden_q_index is None:
+            return
+        q = self._hidden_flat(self._hidden_q_index, self._proj_q_stride, env_ids)
+        qd = self._hidden_flat(self._hidden_qd_index, self._proj_qd_stride, env_ids)
+        values = self._hidden_targets[env_ids].flatten()
+        for state in (self.state_0, self.state_1):
+            wp.to_torch(state.joint_q)[q] = values
+            wp.to_torch(state.joint_qd)[qd] = 0.0
+
+    def _dynamic_scene_objects(self):
+        """Per-env lists of the scene library's dynamic primitive objects, or None.
+
+        None when there are no scenes or every object is a fixed box (those
+        go through ``_add_static_scene_boxes``). Dynamic objects must be
+        static-pose (no motion) box, sphere or cylinder primitives, and a
+        scene cannot mix them with fixed ones.
+        """
+        if self.scene_lib.num_scenes() == 0:
+            return None
+        from protomotions.components.scene_lib import (
+            BoxSceneObject,
+            CylinderSceneObject,
+            SphereSceneObject,
+        )
+
+        fixed = [
+            bool(obj.options.fix_base_link)
+            for scene in self.scene_lib.scenes
+            for obj in scene.objects
+        ]
+        if not fixed or all(fixed):
+            return None
+        if any(fixed):
+            raise NotImplementedError(
+                "Newton scenes must be all fixed boxes or all dynamic primitives"
+            )
+        primitives = (BoxSceneObject, SphereSceneObject, CylinderSceneObject)
+        for scene in self.scene_lib.scenes:
+            for obj in scene.objects:
+                if not isinstance(obj, primitives) or obj.has_motion():
+                    raise NotImplementedError(
+                        "Newton dynamic scene objects must be box, sphere or cylinder "
+                        f"primitives without motion, got {type(obj).__name__}"
+                    )
+        return [list(scene.objects) for scene in self.scene_lib.scenes]
+
+    def _add_dynamic_scene_object(self, builder, obj, offset, index) -> int:
+        """One free rigid body for a dynamic primitive, in the current world.
+
+        Mass comes from ``options.mass`` (converted to the density that gives
+        it) or ``options.density``. Friction defaults to the terrain's.
+        """
+        import math
+
+        from protomotions.components.scene_lib import (
+            BoxSceneObject,
+            SphereSceneObject,
+        )
+
+        if isinstance(obj, BoxSceneObject):
+            volume = obj.width * obj.depth * obj.height
+        elif isinstance(obj, SphereSceneObject):
+            volume = 4.0 / 3.0 * math.pi * obj.radius**3
+        else:  # cylinder, axis along local z
+            volume = math.pi * obj.radius**2 * obj.height
+        options = obj.options
+        density = options.mass / volume if options.mass is not None else options.density
+        friction = (
+            self.terrain.sim_config.static_friction if self.terrain is not None else 1.0
+        )
+        mu = options.static_friction
+        cfg = newton.ModelBuilder.ShapeConfig(
+            density=float(density),
+            mu=friction if mu is None else mu,
+            restitution=options.restitution or 0.0,
+        )
+        x, y, z = (float(v) for v in obj.translation.reshape(-1)[:3])
+        rot = tuple(float(v) for v in obj.rotation.reshape(-1)[:4])  # xyzw
+        body = builder.add_body(
+            xform=wp.transform((offset[0] + x, offset[1] + y, z), rot),
+            label=f"scene_object_{index}",
+        )
+        if isinstance(obj, BoxSceneObject):
+            builder.add_shape_box(
+                body=body, hx=obj.width / 2, hy=obj.depth / 2, hz=obj.height / 2, cfg=cfg
+            )
+        elif isinstance(obj, SphereSceneObject):
+            builder.add_shape_sphere(body=body, radius=obj.radius, cfg=cfg)
+        else:
+            builder.add_shape_cylinder(
+                body=body, radius=obj.radius, half_height=obj.height / 2, cfg=cfg
+            )
+        return body
+
+    def _widen_object_collision_bounds(self) -> None:
+        """Make the broadphase bounds of dynamic object geoms cover every world.
+
+        MuJoCo-Warp builds one model from world 0: ``geom_aabb`` is shared by
+        all worlds and ``geom_rbound`` is expanded but never refreshed from
+        Newton, so an object larger than world 0's would have too-small
+        bounds and miss contacts. Each object geom gets the largest bounds
+        over all worlds instead (conservative: extra narrowphase work only).
+        """
+        if self._num_dynamic_objects == 0:
+            return
+        mjw = self.solver.mjw_model
+        geom_to_shape = wp.to_torch(self.solver.mjc_geom_to_newton_shape).long()
+        shape_body = wp.to_torch(self.model.shape_body).long()
+        shape_type = wp.to_torch(self.model.shape_type).long()
+        scale = wp.to_torch(self.model.shape_scale)
+        object_body = torch.tensor(
+            ["scene_object_" in str(label) for label in self.model.body_label],
+            device=shape_body.device,
+        )
+        aabb = wp.to_torch(mjw.geom_aabb)  # [1 or W, G, 2, 3]: center, half size
+        rbound = wp.to_torch(mjw.geom_rbound)  # [1 or W, G]
+        for geom in range(geom_to_shape.shape[1]):
+            shapes = geom_to_shape[:, geom]
+            if (shapes < 0).any() or not bool(object_body[shape_body[shapes]].all()):
+                continue
+            kind = int(shape_type[shapes[0]])
+            s = scale[shapes]
+            if kind == int(newton.GeoType.SPHERE):
+                half = s[:, :1].expand(-1, 3)
+            elif kind == int(newton.GeoType.BOX):
+                half = s
+            elif kind == int(newton.GeoType.CYLINDER):
+                half = torch.stack((s[:, 0], s[:, 0], s[:, 1]), dim=-1)
+            else:
+                continue
+            half = half.amax(dim=0)
+            if kind == int(newton.GeoType.SPHERE):
+                radius = half[0]
+            else:
+                radius = half.norm() if kind == int(newton.GeoType.BOX) else (
+                    half[0] ** 2 + half[2] ** 2
+                ).sqrt()
+            aabb[:, geom, 0] = 0.0
+            aabb[:, geom, 1] = half
+            rbound[:, geom] = radius
+
+    def _object_joint_views(self, state):
+        """[E, O, 7] pose (xyz + xyzw) and [E, O, 6] velocity views into ``state``."""
+        num_obj = self._num_dynamic_objects
+        q = wp.to_torch(state.joint_q).view(self.num_envs, self._proj_q_stride)
+        qd = wp.to_torch(state.joint_qd).view(self.num_envs, self._proj_qd_stride)
+        pose = q[:, self._obj_jq_offset : self._obj_jq_offset + 7 * num_obj]
+        vel = qd[:, self._obj_jqd_offset : self._obj_jqd_offset + 6 * num_obj]
+        return pose.view(self.num_envs, num_obj, 7), vel.view(self.num_envs, num_obj, 6)
+
+    def _write_object_states(self, object_states: ObjectState, env_ids) -> None:
+        """Write object poses/velocities of ``env_ids`` into both states (no FK)."""
+        if self._num_dynamic_objects == 0 or object_states is None:
+            return
+        rows = env_ids.long()
+        for state in (self.state_0, self.state_1):
+            pose, vel = self._object_joint_views(state)
+            pose[rows, :, :3] = object_states.root_pos.to(pose)
+            pose[rows, :, 3:] = object_states.root_rot.to(pose)
+            lin = object_states.root_vel
+            ang = object_states.root_ang_vel
+            vel[rows, :, :3] = 0.0 if lin is None else lin.to(vel)
+            vel[rows, :, 3:] = 0.0 if ang is None else ang.to(vel)
+
+    def set_object_root_state(
+        self, object_states: ObjectState, env_ids: torch.Tensor
+    ) -> None:
+        """Teleport the dynamic scene objects of ``env_ids`` (common convention,
+        xyzw), leaving the robot as it is. Rows of ``object_states`` follow
+        ``env_ids``: [len(env_ids), num_objects, *]."""
+        if self._num_dynamic_objects == 0:
+            raise RuntimeError("No dynamic scene objects in this Newton model")
+        self._write_object_states(object_states, env_ids)
+        newton.eval_fk(
+            self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0
+        )
+        newton.eval_fk(
+            self.model, self.state_1.joint_q, self.state_1.joint_qd, self.state_1
+        )
 
     def _add_static_scene_boxes(self, builder) -> None:
         """Add the scene library's fixed boxes as static world shapes.
@@ -427,9 +735,9 @@ class NewtonSimulator(Simulator):
         self._pd_num_dofs = num_dofs
 
         is_floating = not self.robot_config.asset.fix_base_link
-        num_proj = self._proj_config.num_projectiles
-        self._pd_q_stride = (7 if is_floating else 0) + num_dofs + num_proj * 7
-        self._pd_qd_stride = (6 if is_floating else 0) + num_dofs + num_proj * 6
+        # Per-world strides, including projectiles and dynamic scene objects.
+        self._pd_q_stride = self._proj_q_stride
+        self._pd_qd_stride = self._proj_qd_stride
         self._pd_q_dof_start = 7 if is_floating else 0
         self._pd_qd_dof_start = 6 if is_floating else 0
 
@@ -490,6 +798,7 @@ class NewtonSimulator(Simulator):
         mj_geom_gap = wp.to_torch(self.solver.mjw_model.geom_gap)
         mj_geom_gap[:] = 0.01
         self.solver.mjw_model.geom_gap = wp.from_torch(mj_geom_gap, dtype=wp.float32)
+        self._widen_object_collision_bounds()
 
         self.viewer = None
         if not self.headless:
@@ -501,6 +810,7 @@ class NewtonSimulator(Simulator):
         self.state_0 = self.model.state()
         self.state_1 = self.model.state()
         self.control = self.model.control()
+        self._write_hidden_targets()
 
         newton.eval_fk(
             self.model, self.model.joint_q, self.model.joint_qd, self.state_0
@@ -780,7 +1090,11 @@ class NewtonSimulator(Simulator):
             self.model.body_label, body_world, num_worlds, all_names
         )
         projectiles = resolve_world_projectile_indices(
-            body_world, num_worlds, robot_bodies, self._proj_config.num_projectiles
+            body_world,
+            num_worlds,
+            robot_bodies,
+            self._proj_config.num_projectiles,
+            self._num_dynamic_objects,
         )
         num_rows = len(layout.body_index)
         row_of_body, column_of_body = {}, {}
@@ -955,6 +1269,10 @@ class NewtonSimulator(Simulator):
         self.robot_view.set_dof_velocities(self.state_1, dof_vel_3d, mask=env_mask)
         self.robot_view.set_dof_positions(self.state_1, dof_pos_3d, mask=env_mask)
 
+        # Dynamic scene objects (static fixed boxes have no state).
+        self._write_object_states(new_object_states, env_ids)
+        self._reset_hidden_joints(env_ids)
+
         # Clear forces after reset
         self.state_0.clear_forces()
         self.state_1.clear_forces()
@@ -1082,8 +1400,19 @@ class NewtonSimulator(Simulator):
     def _get_simulator_object_root_state(
         self, env_ids: Optional[torch.Tensor] = None
     ) -> ObjectState:
-        """Returns empty object state (objects not supported in Newton)."""
-        return ObjectState(state_conversion=StateConversion.SIMULATOR)
+        """Dynamic scene objects' root state; empty for fixed boxes / no scene."""
+        if self._num_dynamic_objects == 0:
+            return ObjectState(state_conversion=StateConversion.SIMULATOR)
+        pose, vel = self._object_joint_views(self.state_0)
+        rows = slice(None) if env_ids is None else env_ids
+        pose, vel = pose[rows].clone(), vel[rows].clone()
+        return ObjectState(
+            root_pos=pose[..., :3],
+            root_rot=pose[..., 3:],
+            root_vel=vel[..., :3],
+            root_ang_vel=vel[..., 3:],
+            state_conversion=StateConversion.SIMULATOR,
+        )
 
     def _get_simulator_dof_forces(self, env_ids=None):
         """Returns the DOF forces."""

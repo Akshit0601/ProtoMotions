@@ -56,11 +56,13 @@ def resolve_world_projectile_indices(
     num_worlds: int,
     robot_indices: List[List[int]],
     num_projectiles: int,
+    num_scene_objects: int = 0,
 ) -> List[List[int]]:
     """Projectile bodies per world, in creation order: ``[world][projectile]``.
 
-    Projectiles are the only non-robot bodies the backend adds to a world, in
-    ``ProjectileConfig`` order, so they are the remaining bodies of that world.
+    Besides the robot, the backend adds the projectiles (in ``ProjectileConfig``
+    order) and then ``num_scene_objects`` dynamic scene objects to each world,
+    so the projectiles are the first remaining bodies of that world.
     """
     robot = {index for world in robot_indices for index in world}
     result = []
@@ -70,12 +72,12 @@ def resolve_world_projectile_indices(
             for index, owner in enumerate(body_world)
             if int(owner) == world and index not in robot
         ]
-        if len(others) != num_projectiles:
+        if len(others) != num_projectiles + num_scene_objects:
             raise ValueError(
                 f"World {world} has {len(others)} non-robot bodies, expected "
-                f"{num_projectiles} projectiles"
+                f"{num_projectiles} projectiles + {num_scene_objects} scene objects"
             )
-        result.append(others)
+        result.append(others[:num_projectiles])
     return result
 
 
