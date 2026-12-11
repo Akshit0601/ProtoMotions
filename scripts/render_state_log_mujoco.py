@@ -101,6 +101,7 @@ def main():
     speed = np.linalg.norm(np.diff(root_pos[:, :2], axis=0), axis=1) * fps
     speed = np.convolve(np.r_[speed[:1], speed], np.ones(fps) / fps, mode="same")  # 1 s mean
     cmd = log["cmd_speed"] if "cmd_speed" in log.files else None
+    waypoints = log["waypoints"] if "waypoints" in log.files else None
     set_frame(0)
     cam.lookat[:] = [root_pos[0, 0], root_pos[0, 1], 0.8]
     for _ in range(2):  # the first offscreen frame comes out without the floor; discard it
@@ -111,6 +112,8 @@ def main():
             set_frame(t)
             cam.lookat[:] = [root_pos[t, 0], root_pos[t, 1], 0.8]
             renderer.update_scene(data, cam)
+            if waypoints is not None:
+                draw_waypoints(renderer.scene, waypoints)
             frame = renderer.render()
             if cmd is not None:
                 frame = overlay(frame, f"cmd {cmd[t]:.2f} m/s   actual {speed[t]:.2f} m/s   t {t / fps:5.1f}s")
@@ -119,6 +122,19 @@ def main():
         writer.close()
         renderer.close()
     print(f"wrote {out} ({len(dof)} frames, {len(dof) / fps:.1f}s at {fps} fps)")
+
+
+def draw_waypoints(scene, waypoints):
+    """Orange spheres at the logged waypoints [N,2] (ground XY), numbered by order."""
+    for xy in waypoints:
+        if scene.ngeom >= scene.maxgeom:
+            return
+        mujoco.mjv_initGeom(
+            scene.geoms[scene.ngeom], mujoco.mjtGeom.mjGEOM_SPHERE,
+            np.array([0.12, 0, 0]), np.array([xy[0], xy[1], 0.12]),
+            np.eye(3).flatten(), np.array([1.0, 0.5, 0.1, 1.0], dtype=np.float32),
+        )
+        scene.ngeom += 1
 
 
 def overlay(frame, text):
