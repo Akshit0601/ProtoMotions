@@ -50,23 +50,26 @@ class PathParts:
     # 1 m spacing: ((1.0, 0.0), (2.0, 0.0), (3.0, 0.1), (4.0, 0.3), (4.9, 0.7),
     #               (5.7, 1.3), (6.3, 2.1), (6.7, 3.0), (6.9, 4.0), (7.0, 5.0))
     # Original:    ((2.0, 0.0), (4.0, 1.5), (5.0, 4.0), (3.5, 6.0), (1.0, 6.5))
+    # Zigzag (1, 0) -> (-5.65, -0.53) -> (10.18, 3.26) -> (-4.22, -3.34) ->
+    # (16.02, 2.83), linearly interpolated to 10 points: the 5 corners kept,
+    # 5 points added evenly along the segments, more on the longer ones.
     waypoints: Tuple[Tuple[float, float], ...] = (
-        # (1.00, 0.00),
-        # (2.24, 0.00),
-        # (3.77, 0.15),
-        # (5.65, 0.53),
-        # (7.82, 1.49),
-        # (10.18, 3.26),
-        # (12.37, 6.19),
-        # (14.22, 10.34),
-        # (15.33, 15.87),
-        (16.02, 22.83),
+        (1.00, 0.00),  # original
+        (-2.33, -0.27),
+        (-5.65, -0.53),  # original
+        (2.26, 1.36),
+        (10.18, 3.26),  # original
+        (2.98, -0.04),
+        (-4.22, -3.34),  # original
+        (2.53, -1.28),
+        (9.27, 0.77),
+        (16.02, 2.83),  # original
     )
     frame: str = "robot"  # robot | world
     # Speed along the path used for the deadlines (m/s, 0 < speed <= 5):
     # each slot is due in (path distance to its waypoint) / speed seconds.
     # The C / speed-down keys still adjust it at runtime.
-    speed: float = 2.0
+    speed: float = 2.5
     # Waypoints more than this many seconds ahead along the path are hidden
     # from the model (the next one is always shown). None = show every upcoming
     # waypoint from the start, up to the model's 5 slots.
@@ -132,8 +135,8 @@ class StyleParts:
       auto - run when PATH_SPEED >= 1.6 m/s, else walk
     """
 
-    preset: str = "walk"
-    velocity: bool = True  # include the clip's body velocities (they carry its speed)
+    preset: str = "auto"
+    velocity: bool = False  # include the clip's body velocities (they carry its speed)
 
     def validate(self):
         if self.preset not in ("off", "walk", "run", "auto"):
@@ -149,10 +152,10 @@ class VelocityParts:
     the last waypoint is reached. Needs a model trained with velocity commands.
     """
 
-    enabled: bool = False  # False: velocity token masked (skipped by the transformer)
+    enabled: bool = True  # False: velocity token masked (skipped by the transformer)
     # m/s (0 < speed <= 5). None = use path.speed, so the command matches the
-    # deadlines and follows the C / speed-down keys at runtime.
-    speed: Optional[float] = 1.5
+    # deadlines and followF  #s the C / speed-down keys at runtime.
+    speed: Optional[float] = 2.5
 
     def validate(self):
         if self.speed is not None and not 0 < self.speed <= 5.0:
@@ -175,8 +178,8 @@ class SceneParts:
     box contacts, clearance and waypoint progress.
     """
 
-    enabled: bool = True
-    observe: bool = True  # False: the scene-box tokens stay empty (baseline)
+    enabled: bool = False
+    observe: bool = False  # False: the scene-box tokens stay empty (baseline)
     max_observed: int = 2  # boxes shown at once, 1 or 2 (the model's capacity)
     sense_radius: float = 3.0  # m from the pelvis (XY) to a box's nearest side
 
@@ -221,7 +224,7 @@ class TraceParts:
     trajectory coloured by time, heading arrows, the waypoints and any scene
     boxes. Rewritten every ``save_every_seconds`` and at the end of the run."""
 
-    output: Optional[str] = "trajectories/path_trace_obs.png"  # None = no trace
+    output: Optional[str] = "trajectories/runner.png"  # None = no trace
     save_every_seconds: float = 2.0
     arrow_every_seconds: float = 1.0  # heading arrow spacing along the trace
 

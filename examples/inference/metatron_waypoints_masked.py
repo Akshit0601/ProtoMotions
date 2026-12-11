@@ -32,7 +32,7 @@ metatron_waypoints_masked_config.py (``GoalParts``). The defaults are:
   local stream carries the built-in get-up torso-height goals instead.
 
 Run:
-  python protomotions/inference_agent.py --simulator mujoco --num-envs 1 \\
+  python protomotions/inference_agent.py --simulator newton --num-envs 1 \\
       --checkpoint data/pretrained_models/metatron/G1/inference_last.ckpt \\
       --inference-config examples/inference/metatron_waypoints_masked.py
 
