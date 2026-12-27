@@ -686,7 +686,9 @@ def test_component_builder_constructs_dependency_classes_and_scene_weights(monke
     monkeypatch.setattr(component_builder, "get_class", lambda target: _Simulator)
     device = torch.device("cpu")
     terrain_cfg = SimpleNamespace(name="terrain")
-    scene_cfg = SimpleNamespace(scene_file=None, inline_scenes=None)
+    scene_cfg = SimpleNamespace(
+        scene_file=None, inline_scenes=None, build_scenes=lambda num_envs: None
+    )
     motion_cfg = SimpleNamespace(
         motion_file="motions.yaml",
         motion_file_switch_mode=MotionFileSwitchMode.FIXED,

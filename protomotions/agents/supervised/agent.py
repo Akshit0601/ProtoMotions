@@ -25,6 +25,9 @@ from protomotions.agents.optimizer.factory import instantiate_optimizer
 from protomotions.agents.base_agent.agent import BaseAgent
 from protomotions.agents.base_agent.model import BaseModel
 from protomotions.agents.supervised.config import RolloutActor
+from protomotions.agents.utils.normalization import (
+    materialize_lazy_running_stats_from_state_dict,
+)
 from protomotions.agents.supervised.expert_utils import (
     get_expert_actor_in_keys,
     validate_expert_sensor_contract,
@@ -132,6 +135,8 @@ class SupervisedAgent(BaseAgent):
                 for key, value in state_dict.items()
                 if key.startswith(prefix)
             }
+        # Parts the deployable pass above did not run still have no statistics.
+        materialize_lazy_running_stats_from_state_dict(expert_actor, state_dict)
         expert_actor.load_state_dict(state_dict)
         for param in expert_model.parameters():
             param.requires_grad = False

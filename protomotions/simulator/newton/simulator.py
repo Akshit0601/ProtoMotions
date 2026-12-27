@@ -26,6 +26,7 @@ from protomotions.simulator.base_simulator.simulator_state import (
 )
 from protomotions.simulator.newton.config import NewtonSimulatorConfig
 from protomotions.simulator.newton.joint_mapping import builder_joint_mapping
+from protomotions.simulator.newton.static_scene import static_box_geometry
 from protomotions.simulator.newton.contact_utils import (
     contact_force_matrix,
     resolve_world_body_indices,
@@ -255,7 +256,16 @@ class NewtonSimulator(Simulator):
 
         # 6. Replicate into worlds with ground plane
         builder = newton.ModelBuilder()
-        builder.replicate(self.robot, self.num_envs)
+        if self.scene_lib.num_scenes() == 0:
+            builder.replicate(self.robot, self.num_envs)
+        else:
+            # One world per env holding its robot and its own boxes. Boxes added
+            # outside a world are global: every env would collide with them all.
+            for env_id in range(self.num_envs):
+                builder.begin_world()
+                builder.add_builder(self.robot)
+                self._add_static_scene_boxes(builder, env_id)
+                builder.end_world()
 
         if self.terrain is not None:
             ground_cfg = newton.ModelBuilder.ShapeConfig(
@@ -265,7 +275,6 @@ class NewtonSimulator(Simulator):
             builder.add_ground_plane(cfg=ground_cfg)
         else:
             builder.add_ground_plane()
-        self._add_static_scene_boxes(builder)
 
         self.model = builder.finalize()
         self.model.set_gravity((0.0, 0.0, -9.81))
@@ -281,48 +290,84 @@ class NewtonSimulator(Simulator):
         self._proj_q_stride = self._proj_jq_offset + num_proj * 7
         self._proj_qd_stride = self._proj_jqd_offset + num_proj * 6
 
-    def _add_static_scene_boxes(self, builder) -> None:
-        """Add the scene library's fixed boxes as static world shapes.
+    def _add_static_scene_boxes(self, builder, env_id: int) -> None:
+        """Add env ``env_id``'s fixed scene boxes to the world being built.
 
-        Each env's scene is placed at its scene offset, as the other backends
-        do. Only fixed (``fix_base_link``) static box primitives are supported:
-        they collide and render, but have no object state (the object root
-        state stays empty). Any other scene object is refused.
+        The scene is placed at its scene offset, as the other backends do. Only
+        fixed (``fix_base_link``) static box primitives are supported: they
+        collide and render, but have no object state (the object root state
+        stays empty). Any other scene object is refused. Every env must have
+        the same number of boxes (Newton replicates one world's layout);
+        ``SceneLib`` enforces it.
         """
-        if self.scene_lib.num_scenes() == 0:
-            return
         from protomotions.components.scene_lib import BoxSceneObject
 
         friction = (
             self.terrain.sim_config.static_friction if self.terrain is not None else 1.0
         )
-        for env_id, scene in enumerate(self.scene_lib.scenes):
-            offset_x, offset_y = self.scene_lib.scene_offsets[env_id]
-            for obj in scene.objects:
-                if (
-                    not isinstance(obj, BoxSceneObject)
-                    or not obj.options.fix_base_link
-                    or obj.has_motion()
-                ):
-                    raise NotImplementedError(
-                        "Newton supports only fixed, static box scene objects, got "
-                        f"{type(obj).__name__}"
-                    )
-                x, y, z = (float(v) for v in obj.translation.reshape(-1)[:3])
-                rot = tuple(float(v) for v in obj.rotation.reshape(-1)[:4])  # xyzw
-                mu = obj.options.static_friction
-                cfg = newton.ModelBuilder.ShapeConfig(
-                    mu=friction if mu is None else mu,
-                    restitution=obj.options.restitution or 0.0,
+        offset_x, offset_y = self.scene_lib.scene_offsets[env_id]
+        for obj in self.scene_lib.scenes[env_id].objects:
+            if (
+                not isinstance(obj, BoxSceneObject)
+                or not obj.options.fix_base_link
+                or obj.has_motion()
+            ):
+                raise NotImplementedError(
+                    "Newton supports only fixed, static box scene objects, got "
+                    f"{type(obj).__name__}"
                 )
-                builder.add_shape_box(
-                    body=-1,
-                    xform=wp.transform((offset_x + x, offset_y + y, z), rot),
-                    hx=obj.width / 2,
-                    hy=obj.depth / 2,
-                    hz=obj.height / 2,
-                    cfg=cfg,
-                )
+            x, y, z = (float(v) for v in obj.translation.reshape(-1)[:3])
+            rot = tuple(float(v) for v in obj.rotation.reshape(-1)[:4])  # xyzw
+            mu = obj.options.static_friction
+            cfg = newton.ModelBuilder.ShapeConfig(
+                mu=friction if mu is None else mu,
+                restitution=obj.options.restitution or 0.0,
+            )
+            builder.add_shape_box(
+                body=-1,
+                xform=wp.transform((offset_x + x, offset_y + y, z), rot),
+                hx=obj.width / 2,
+                hy=obj.depth / 2,
+                hz=obj.height / 2,
+                cfg=cfg,
+            )
+
+    def _write_static_scene_geometry(self) -> None:
+        """Give each world's static boxes their own pose and collision bounds.
+
+        Newton leaves world 0's in every world; see ``static_scene.py``. A
+        single world was compiled from its own boxes and needs nothing.
+        """
+        if self.scene_lib.num_scenes() == 0 or self.num_envs == 1:
+            return
+        boxes = static_box_geometry(
+            self.solver.mjc_geom_to_newton_shape.numpy(),
+            self.model.shape_body.numpy(),
+            self.model.shape_world.numpy(),
+            self.model.shape_transform.numpy(),
+            self.model.shape_scale.numpy(),
+        )
+        at = (boxes.world, boxes.geom)
+        mjw_model, mjw_data = self.solver.mjw_model, self.solver.mjw_data
+        xpos, xmat = mjw_data.geom_xpos.numpy(), mjw_data.geom_xmat.numpy()
+        xpos[at], xmat[at] = boxes.xpos, boxes.xmat
+        mjw_data.geom_xpos.assign(xpos)
+        mjw_data.geom_xmat.assign(xmat)
+
+        def per_world(array):
+            values = array.numpy()
+            if values.shape[0] == 1:
+                values = np.repeat(values, self.num_envs, axis=0)
+            return values.copy()
+
+        rbound, aabb = per_world(mjw_model.geom_rbound), per_world(mjw_model.geom_aabb)
+        rbound[at] = boxes.rbound
+        aabb[at] = np.stack(
+            (np.zeros_like(boxes.half_extents), boxes.half_extents), axis=1
+        )
+        device = self.model.device
+        mjw_model.geom_rbound = wp.array(rbound, dtype=wp.float32, device=device)
+        mjw_model.geom_aabb = wp.array(aabb, dtype=wp.vec3, device=device)
 
     def _zero_passive_forces(self) -> None:
         """Zero out MuJoCo passive stiffness/damping loaded from MJCF.
@@ -490,6 +535,7 @@ class NewtonSimulator(Simulator):
         mj_geom_gap = wp.to_torch(self.solver.mjw_model.geom_gap)
         mj_geom_gap[:] = 0.01
         self.solver.mjw_model.geom_gap = wp.from_torch(mj_geom_gap, dtype=wp.float32)
+        self._write_static_scene_geometry()
 
         self.viewer = None
         if not self.headless:

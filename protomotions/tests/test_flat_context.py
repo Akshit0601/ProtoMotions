@@ -968,6 +968,8 @@ def test_control_namespaces_are_the_ones_tagged_owner_control():
         "path",
         "target",
         "scene_boxes",
+        "teacher_prompt",
+        "navigation",
     )
     fields = vars(EnvContext)
     for namespace in CONTROL_NAMESPACES:

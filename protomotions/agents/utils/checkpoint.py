@@ -29,6 +29,14 @@ def prepare_model_state_dict(model: nn.Module, state_dict: dict) -> dict:
                 if key.startswith(prefix):
                     del state[key]
 
+    # Networks the target model deliberately does without (a deployable student
+    # has no privileged encoder). Refuse if it still owns one of that name.
+    for name in getattr(model, "discarded_checkpoint_modules", lambda: ())():
+        if getattr(model, name, None) is not None:
+            raise ValueError(f"Network {name!r} is in use and cannot be discarded")
+        for key in [key for key in state if key.startswith(name + ".")]:
+            del state[key]
+
     optional_modules = getattr(model, "optional_checkpoint_modules", lambda: ())()
     for name in optional_modules:
         if name not in IGNORE_IF_TARGET_ABSENT:

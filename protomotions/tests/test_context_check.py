@@ -758,6 +758,8 @@ IN_TREE_CONTROL_CONFIGS = (
     "protomotions.envs.control.target_control.TargetControlConfig",
     "protomotions.envs.control.gpc_sft_reference_target_control."
     "GPCSFTReferenceTargetControlConfig",
+    # Outside envs/control: it reuses the waypoint prompter of examples/inference.
+    "examples.inference.metatron_navigator_control.NavigatorTeacherConfig",
 )
 
 

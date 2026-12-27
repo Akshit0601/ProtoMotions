@@ -1103,6 +1103,12 @@ class SceneLibConfig:
         },
     )
 
+    def build_scenes(self, num_envs: int) -> Optional[List["Scene"]]:
+        """Scenes generated for ``num_envs`` envs, or None (the default) to use
+        ``scene_file`` / ``inline_scenes``. A config that generates its scenes
+        overrides this, so the saved bundle carries the recipe, not the boxes."""
+        return None
+
 
 @dataclass(frozen=True)
 class ScenePairing:

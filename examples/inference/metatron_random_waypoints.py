@@ -68,7 +68,8 @@ from dataclasses import dataclass
 import torch
 
 from examples.inference import metatron_waypoints as waypoints
-from examples.inference.metatron_waypoints import RUN_SPEED_THRESHOLD, load_style_clip
+from examples.inference.metatron_path_prompter import TurnSpeedMixin
+from examples.inference.metatron_waypoints import RUN_SPEED_THRESHOLD
 from examples.inference.metatron_waypoints_masked import (
     MaskedWaypointControl,
     MaskedWaypointControlConfig,
@@ -150,12 +151,6 @@ TRIAL_COLUMNS = (
     "waypoints_reached", "num_waypoints", "falls", "cross_track_mean",
     "cross_track_rms", "cross_track_max", "walked_m", "final_goal_distance", "trace",
 )
-STYLE_FIELDS = (
-    "style_pose_samples",
-    "style_velocity_samples",
-    "style_condition_masks",
-    "style_frame_masks",
-)
 
 log = logging.getLogger("metatron_random_waypoints")
 
@@ -215,8 +210,13 @@ class RandomWaypointControlConfig(MaskedWaypointControlConfig):
     _target_: str = "examples.inference.metatron_random_waypoints.RandomWaypointControl"
 
 
-class RandomWaypointControl(MaskedWaypointControl):
+class RandomWaypointControl(TurnSpeedMixin, MaskedWaypointControl):
     """One random trial per env; per-env speed, path, metrics and termination."""
+
+    brake_decel = BRAKE_DECEL
+    ramp_accel = RAMP_ACCEL
+    align_deg = ALIGN_DEG
+    min_speed = MIN_SPEED
 
     def __init__(self, config, inputs):
         super().__init__(config, inputs)
@@ -237,15 +237,7 @@ class RandomWaypointControl(MaskedWaypointControl):
         # Per-env auto style: both clips, chosen per row in _pack_style.
         self.style_sets = None
         if config.parts.style.preset == "auto":
-            self.style_sets = {}
-            for name in ("walk", "run"):
-                clip, dt = load_style_clip(name, self.anchor)
-                clip = {
-                    key: const(f"rw_style_{name}_{key}", value.to(device))
-                    for key, value in clip.items()
-                }
-                span = max(clip["gts"].shape[0] * dt - waypoints.STYLE_OFFSETS[-1] - dt, dt)
-                self.style_sets[name] = (clip, dt, span)
+            self._load_style_sets()
             self.style_run = const("rw_style_run", self.trial_speed >= RUN_SPEED_THRESHOLD)
 
         add = self.state.add
@@ -318,26 +310,6 @@ class RandomWaypointControl(MaskedWaypointControl):
             self.rw_last_index[env_ids] = 1
             self.path_speed[env_ids] = self.rw_ramp[env_ids].clamp_min(MIN_SPEED)
 
-    # ---------------------------------------------------------------- style
-
-    def _pack_prompt(self, env_ids=None):
-        # Bypass the attribute guard: a row index is not per-env state.
-        self.__dict__["_rows"] = slice(None) if env_ids is None else env_ids
-        return super()._pack_prompt(env_ids)
-
-    def _pack_style(self, packed, clock, recovering):
-        if self.style_sets is None:
-            return super()._pack_style(packed, clock, recovering)
-        packs = {}
-        for name, (clip, dt, span) in self.style_sets.items():
-            self.style_clip, self.style_dt, self.style_span = clip, dt, span
-            super()._pack_style(packed, clock, recovering)
-            packs[name] = [getattr(packed, f) for f in STYLE_FIELDS]
-        run = self.style_run[self._rows]
-        for field, walk_value, run_value in zip(STYLE_FIELDS, packs["walk"], packs["run"]):
-            mask = run.view(-1, *([1] * (walk_value.ndim - 1)))
-            setattr(packed, field, torch.where(mask, run_value, walk_value))
-
     # -------------------------------------------------------------- metrics
 
     def advance(self, state):
@@ -346,28 +318,6 @@ class RandomWaypointControl(MaskedWaypointControl):
             self._update_speed()
         self._track()
         return logging_out
-
-    def _update_speed(self):
-        """Turn-aware commanded speed (see SPEED_PROFILE), into path_speed."""
-        rows, index = self.env_rows, self.path_index
-        passed = index != self.rw_last_index
-        self.rw_ramp.copy_(torch.where(passed, self.corner_speed[rows, index - 1], self.rw_ramp))
-        self.rw_last_index.copy_(index)
-        xy = self.body_pos[:, self.anchor, :2]
-        a, b = self.path[rows, index - 1], self.path[rows, index]
-        segment = b - a
-        forward = semantic_forward_xy(
-            self.body_rot[:, self.anchor], self.forward_axis, w_last=True
-        )
-        error = torch.atan2(forward[:, 1], forward[:, 0]) - torch.atan2(segment[:, 1], segment[:, 0])
-        error = torch.atan2(torch.sin(error), torch.cos(error)).abs()
-        aligned = (error < math.radians(ALIGN_DEG)) & ~self.recovering
-        ramp = torch.minimum(self.rw_ramp + RAMP_ACCEL * self.dt, self.trial_speed)
-        self.rw_ramp.copy_(torch.where(aligned, ramp, self.rw_ramp))
-        corner = self.corner_speed[rows, index]
-        brake = torch.sqrt(corner * corner + 2 * BRAKE_DECEL * (b - xy).norm(dim=-1))
-        speed = torch.minimum(torch.minimum(self.trial_speed, brake), self.rw_ramp)
-        self.path_speed.copy_(speed.clamp_min(MIN_SPEED))
 
     def _track(self):
         live = ~self.rw_done

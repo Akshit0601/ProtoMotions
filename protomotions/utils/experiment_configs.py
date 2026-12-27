@@ -117,9 +117,25 @@ def save_experiment_configs(
     return path
 
 
+def _make_examples_importable() -> None:
+    """Append the repository root to ``sys.path``, as loading a recipe does.
+
+    A bundle may name classes under ``examples/`` (the navigator's control).
+    ``python protomotions/<script>.py`` puts only ``protomotions/`` on the path,
+    and resume and inference load the bundle before, or without, any recipe.
+    """
+    import sys
+
+    root = str(Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.append(root)
+
+
 def load_experiment_configs(path) -> ExperimentConfigs:
     """Rebuild the bundle through the real constructors; refuse a stale version."""
     import json
+
+    _make_examples_importable()
 
     from protomotions.utils.config_schema import _REGEN, FORMAT_VERSION, from_tree
 

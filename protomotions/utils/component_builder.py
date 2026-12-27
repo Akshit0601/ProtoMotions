@@ -66,7 +66,9 @@ def build_scene_lib_from_config(
     return SceneLib(
         config=scene_lib_config,
         num_envs=num_envs,
-        scenes=None,  # SceneLib reads config.inline_scenes itself
+        # None unless the config generates its scenes; SceneLib then reads
+        # config.scene_file / config.inline_scenes itself.
+        scenes=scene_lib_config.build_scenes(num_envs),
         device=device,
         terrain=terrain,
         scene_weights=scene_weights,

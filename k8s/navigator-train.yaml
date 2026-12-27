@@ -1,0 +1,56 @@
+# Metatron navigator training on one node. See README.md in this folder.
+#
+# Replace every <PLACEHOLDER>. Nothing here creates the namespace, the image, the
+# volume or the secret.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: g1-navigator
+  namespace: <NAMESPACE>
+spec:
+  # The training loop retries inside the pod; a pod lost to preemption is replaced
+  # and resumes from results/g1_navigator/last.ckpt on the volume.
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: train
+          image: <IMAGE> # built from Dockerfile.newton
+          workingDir: /data/ProtoMotions # the repository, copied to the volume
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              python scripts/download_metatron.py # skips files already there
+              WANDB=""
+              if [ -n "${WANDB_API_KEY:-}" ]; then WANDB="--use-wandb"; fi
+              exec bash scripts/cluster/lepton_train_loop.sh \
+                python newton g1_navigator "$PWD" 50 \
+                --robot-name g1 --simulator newton --headless \
+                --experiment-path examples/experiments/metatron/g1_navigator.py \
+                --experiment-name g1_navigator \
+                --motion-file data/motion_for_trackers/g1_random_subset_tiny.pt \
+                --checkpoint data/pretrained_models/metatron/G1/inference_last.ckpt \
+                --expert-model-path data/pretrained_models/metatron/G1/inference_last.ckpt \
+                --num-envs "$NUM_ENVS" --batch-size "$BATCH_SIZE" --ngpu "$NUM_GPUS" \
+                $WANDB
+          env:
+            # Per GPU. Set them from the short throughput run.
+            - { name: NUM_ENVS, value: "2048" }
+            - { name: BATCH_SIZE, value: "4096" }
+            - { name: NUM_GPUS, value: "1" } # keep equal to nvidia.com/gpu below
+            - name: WANDB_API_KEY
+              valueFrom:
+                secretKeyRef: { name: wandb, key: api-key, optional: true }
+          resources:
+            requests: { cpu: "8", memory: 48Gi, nvidia.com/gpu: "1" }
+            limits: { cpu: "16", memory: 64Gi, nvidia.com/gpu: "1" }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: shm, mountPath: /dev/shm }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: <PVC> }
+        - name: shm
+          emptyDir: { medium: Memory, sizeLimit: 16Gi }

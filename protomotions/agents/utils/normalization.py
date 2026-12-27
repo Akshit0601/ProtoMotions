@@ -83,6 +83,8 @@ class RunningMeanStd(nn.Module):
         self.shape = shape
         self.device = device
         self._initialized = False
+        # Compress values past the clamp instead of clipping them; see normalize.
+        self.soft_clamp = False
 
         # If shape is provided, initialize buffers immediately
         if shape is not None:
@@ -180,7 +182,15 @@ class RunningMeanStd(nn.Module):
             result = (arr - self.mean.float()) / torch.sqrt(
                 self.var.float() + self.epsilon
             )
-            result = self.maybe_clamp(result)
+            if self.soft_clamp and self.clamp_value is not None:
+                # Identity up to the clamp, then logarithmic with a matching
+                # slope: far values stay ordered instead of all looking alike.
+                limit = self.clamp_value
+                size = result.abs()
+                far = limit * (1 + torch.log(size.clamp_min(limit) / limit))
+                result = torch.where(size > limit, torch.sign(result) * far, result)
+            else:
+                result = self.maybe_clamp(result)
         else:
             arr = self.maybe_clamp(arr)
             result = (

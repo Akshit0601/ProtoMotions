@@ -10,6 +10,7 @@ from typing import Dict, Any, Optional, TYPE_CHECKING
 import torch
 from copy import deepcopy
 
+from protomotions.agents.common.latent import VAE_LATENT_KEY
 from protomotions.envs.context_sources import SENSOR_SOURCES, source_of_path
 
 if TYPE_CHECKING:
@@ -114,6 +115,16 @@ def get_expert_actor_in_keys(expert_agent_config: Any) -> list:
     model_config = getattr(expert_agent_config, "model", None)
     actor_config = getattr(model_config, "actor", model_config)
     actor_in_keys = list(getattr(actor_config, "in_keys", None) or [])
+    prior, trunk = getattr(actor_config, "prior", None), getattr(actor_config, "trunk", None)
+    if not actor_in_keys and prior is not None and trunk is not None:
+        # A MaskedMimic policy declares its inputs on its parts. As an expert it
+        # labels through its deployable path, which never runs the encoder.
+        produced = {*prior.out_keys, VAE_LATENT_KEY}
+        actor_in_keys = list(
+            dict.fromkeys(
+                [*prior.in_keys, *(k for k in trunk.in_keys if k not in produced)]
+            )
+        )
     if not actor_in_keys:
         raise ValueError(
             "Expert agent config must define model.actor.in_keys or model.in_keys "

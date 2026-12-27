@@ -317,6 +317,15 @@ class MaskedMimicContext:
     )
 
 
+class NavigationContext:
+    """Progress of a navigation episode, for its terminations. Privileged."""
+
+    # Seconds spent fallen without a break, and seconds without leaving a small
+    # circle while a goal asks the robot to move.
+    down_seconds: Tensor = FieldPath()
+    stuck_seconds: Tensor = FieldPath()
+
+
 class SteeringContext:
     """Heading and speed targets of the steering task."""
 
@@ -459,6 +468,10 @@ class EnvContext:
     path: PathContext = control_namespace(PathContext)
     target: TargetContext = control_namespace(TargetContext)
     scene_boxes: SceneBoxesContext = control_namespace(SceneBoxesContext)
+    # A second goal prompt with the layout of ``masked_mimic``: what a frozen
+    # teacher is shown while the student reads ``masked_mimic``. Training only.
+    teacher_prompt: MaskedMimicContext = control_namespace(MaskedMimicContext)
+    navigation: NavigationContext = control_namespace(NavigationContext)
 
 
 # The top-level names (dt, progress_buf, current_action ...) form the namespace "".

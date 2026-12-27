@@ -77,6 +77,13 @@ CHECKPOINT_RECIPES = {
     "five_body_tracker": (PACKAGE, "metatron.g1_teacher", {}, "g1"),
     # The SOMA23 animation expert the SOMA student distils.
     "soma_teacher": (PACKAGE, "metatron.soma_teacher", {}, "soma23"),
+    # The navigator's expert is a MaskedMimic policy, as Metatron is.
+    "g1_student": (
+        PACKAGE,
+        "metatron.g1_student",
+        {"expert_model_path": "five_body_tracker"},
+        "g1",
+    ),
     # The prior the PEFT recipes adapt.
     "prior": (PACKAGE, "gpc.prior", {"tracker_checkpoint": "tracker"}, "g1"),
     # The anatomical SOMA tracker whose decoder its GPC prior freezes.
@@ -100,6 +107,7 @@ READS_CHECKPOINT = {
     "gpc.task_steering_headvel_prior_peft_amp": _PRIOR,
     "gpc.task_target_prior_peft": _PRIOR,
     "gpc.task_target_prior_peft_amp": _PRIOR,
+    "metatron.g1_navigator": {"expert_model_path": "g1_student"},
     "metatron.g1_student": {"expert_model_path": "five_body_tracker"},
     "metatron.soma_student": {"expert_model_path": "soma_teacher"},
     # MaskedMimic distils a full-body tracker: its loss target is the expert's
@@ -116,6 +124,7 @@ CONFIGS_NEED_CHECKPOINT = {
     "gpc.prior": (TypeError, "NoneType"),  # Path(None)
     "gpc.prior_anatomic_soma": (TypeError, "NoneType"),
     "gpc.sft_target_prior_peft": (TypeError, "NoneType"),
+    "metatron.g1_navigator": (ValueError, "expert-model-path"),
     "metatron.g1_student": (ValueError, "expert-model-path"),
     "metatron.soma_student": (ValueError, "expert-model-path"),
 }
