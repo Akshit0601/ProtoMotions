@@ -114,6 +114,3 @@ def apply_inference_overrides(configs, args) -> None:
     configs.scene_lib = NavigationSceneLibConfig(layout=layout)
     if prompt == "teacher":
         env.observation_components = teacher_observations(env.observation_components)
-    # Metatron's training-only inputs; its deployable path does not read them.
-    for key in ("max_coords_obs", "mimic_target_poses", "masked_mimic_target_poses"):
-        env.observation_components.pop(key, None)

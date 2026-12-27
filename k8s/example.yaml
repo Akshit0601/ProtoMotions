@@ -1,0 +1,86 @@
+# Downloads the Stage 2 data onto akshit-vol (see plan/plan_v3.md):
+#   /data/LLaVA-Instruct/llava_instruct_150k.json   LLaVA-Instruct-150K (liuhaotian/LLaVA-Instruct-150K on the HF Hub)
+#   /data/coco/train2017/                            COCO train2017 images (118,287 files, ~18 GB)
+# The zip is downloaded onto the PVC (not pod disk) and deleted after unzipping: needs ~36 GB free on the PVC
+# while it runs. Check first: kubectl exec akshit-pvc-shell -- df -h /data
+# Safe to re-run: finished parts are skipped.
+# 1 CPU / 2 GB is exempt from NRP's usage-bounds checks (this Job is network-bound). No GPU.
+# The PVC is ReadWriteOnce: don't run this while another pod on a different node has it mounted.
+# Delete the Job when it's done.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: akshit-download-stage2-data
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: topology.kubernetes.io/region
+                    operator: In
+                    values: ["us-west"]
+      containers:
+        - name: fetch-data
+          image: python:3.11-slim
+          env:
+            - name: PIP_NO_CACHE_DIR
+              value: "1"
+            - name: HF_HOME
+              value: /data/hf_cache
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              apt-get update -qq && apt-get install -y -qq unzip curl > /dev/null
+              pip install -q huggingface_hub
+              df -h /data
+
+              # 1. LLaVA-Instruct-150K annotations
+              mkdir -p /data/LLaVA-Instruct
+              python -c "
+              from huggingface_hub import hf_hub_download
+              hf_hub_download(repo_id='liuhaotian/LLaVA-Instruct-150K', filename='llava_instruct_150k.json',
+                              repo_type='dataset', local_dir='/data/LLaVA-Instruct')"
+
+              # 2. COCO train2017 images (skipped if already unzipped; a .done marker shows the unzip finished)
+              mkdir -p /data/coco
+              if [ ! -f /data/coco/train2017.done ]; then
+                curl -fL --retry 5 -C - -o /data/coco/train2017.zip http://images.cocodataset.org/zips/train2017.zip
+                unzip -q -o /data/coco/train2017.zip -d /data/coco
+                rm -f /data/coco/train2017.zip
+                touch /data/coco/train2017.done
+              fi
+
+              # 3. Checks
+              echo "Images: $(find /data/coco/train2017 -type f | wc -l) (expected 118287)"
+              # Regex scan instead of json.load: the ~230 MB file as Python objects could exceed the 2 GB limit.
+              python -c "
+              import os, re
+              text = open('/data/LLaVA-Instruct/llava_instruct_150k.json').read()
+              images = re.findall(r'\"image\": *\"([^\"]+)\"', text)
+              missing = [i for i in images if not os.path.isfile(os.path.join('/data/coco/train2017', i))]
+              print(f'Samples with an image: {len(images)} | missing images: {len(missing)} (expected 0)', missing[:5])"
+              df -h /data
+              echo "Stage 2 data download complete."
+          volumeMounts:
+            - name: training-data
+              mountPath: /data
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+              ephemeral-storage: 10Gi
+            limits:
+              cpu: "1"
+              memory: 2Gi
+              ephemeral-storage: 10Gi
+      volumes:
+        - name: training-data
+          persistentVolumeClaim:
+            claimName: akshit-vol

@@ -1,56 +1,78 @@
-# Metatron navigator training on one node. See README.md in this folder.
-#
-# Replace every <PLACEHOLDER>. Nothing here creates the namespace, the image, the
-# volume or the secret.
+# Metatron navigator on NRP Nautilus: teacher check, training or evaluation.
+# Set the values marked "set", then see README.md in this folder. No volume is used:
+# code comes from Git, results go to S3.
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: g1-navigator
-  namespace: <NAMESPACE>
+  name: navigator-check # set: a new name for every job
+  namespace: shi-group-ece-advanced
 spec:
-  # The training loop retries inside the pod; a pod lost to preemption is replaced
-  # and resumes from results/g1_navigator/last.ckpt on the volume.
-  backoffLimit: 3
+  backoffLimit: 2
+  activeDeadlineSeconds: 1209600 # 14 days, in case something never ends
+  ttlSecondsAfterFinished: 172800 # the Job deletes itself 2 days after it ends
+  podFailurePolicy:
+    rules:
+      # Preempted or drained: start again without using up a retry.
+      - action: Ignore
+        onPodConditions:
+          - type: DisruptionTarget
   template:
     spec:
       restartPolicy: Never
+      terminationGracePeriodSeconds: 120 # time for the last upload
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: nvidia.com/gpu.product # 24 GB or more, no special access
+                    operator: In
+                    values:
+                      - NVIDIA-GeForce-RTX-3090
+                      - NVIDIA-GeForce-RTX-4090
+                      - NVIDIA-A10
+                      - NVIDIA-L40
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: topology.kubernetes.io/region # next to the S3 west pool
+                    operator: In
+                    values: ["us-west"]
       containers:
-        - name: train
-          image: <IMAGE> # built from Dockerfile.newton
-          workingDir: /data/ProtoMotions # the repository, copied to the volume
-          command: ["/bin/bash", "-c"]
+        - name: navigator
+          image: ghcr.io/astral-sh/uv:python3.11-bookworm
+          command: ["bash", "-c"]
           args:
             - |
               set -euo pipefail
-              python scripts/download_metatron.py # skips files already there
-              WANDB=""
-              if [ -n "${WANDB_API_KEY:-}" ]; then WANDB="--use-wandb"; fi
-              exec bash scripts/cluster/lepton_train_loop.sh \
-                python newton g1_navigator "$PWD" 50 \
-                --robot-name g1 --simulator newton --headless \
-                --experiment-path examples/experiments/metatron/g1_navigator.py \
-                --experiment-name g1_navigator \
-                --motion-file data/motion_for_trackers/g1_random_subset_tiny.pt \
-                --checkpoint data/pretrained_models/metatron/G1/inference_last.ckpt \
-                --expert-model-path data/pretrained_models/metatron/G1/inference_last.ckpt \
-                --num-envs "$NUM_ENVS" --batch-size "$BATCH_SIZE" --ngpu "$NUM_GPUS" \
-                $WANDB
+              apt-get update -qq
+              apt-get install -y -qq git-lfs rclone libgl1 libegl1 libglib2.0-0 > /dev/null
+              GIT_LFS_SKIP_SMUDGE=1 git clone -q "$GIT_REPO" /workspace
+              cd /workspace
+              git checkout -q "$GIT_REF"
+              git log -1 --oneline
+              git lfs install --local > /dev/null
+              git lfs pull -I "protomotions/data/assets/mesh/G1,data/motion_for_trackers/g1_random_subset_tiny.pt"
+              exec bash k8s/navigator_job.sh
           env:
-            # Per GPU. Set them from the short throughput run.
-            - { name: NUM_ENVS, value: "2048" }
-            - { name: BATCH_SIZE, value: "4096" }
-            - { name: NUM_GPUS, value: "1" } # keep equal to nvidia.com/gpu below
+            - { name: MODE, value: "check" } # set: check, train or eval
+            - { name: EXPERIMENT, value: "g1_navigator" } # set: a new name for new settings
+            - { name: GIT_REPO, value: "https://github.com/Akshit0601/ProtoMotions.git" }
+            - { name: GIT_REF, value: "<COMMIT>" } # set: a pushed commit
+            - { name: BUCKET, value: "shi-group-metatron" }
+            - { name: NUM_ENVS, value: "250" } # set: 250 for check and eval, 1024 to start training
+            - { name: BATCH_SIZE, value: "2048" }
+            - { name: ITERATIONS, value: "100" } # set: when training stops
+            - { name: TORCHINDUCTOR_COMPILE_THREADS, value: "4" }
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom: { secretKeyRef: { name: navigator-s3, key: access-key } }
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom: { secretKeyRef: { name: navigator-s3, key: secret-key } }
             - name: WANDB_API_KEY
-              valueFrom:
-                secretKeyRef: { name: wandb, key: api-key, optional: true }
+              valueFrom: { secretKeyRef: { name: navigator-wandb, key: api-key, optional: true } }
+          # NRP: limits within 20% of requests, and requests close to what is used.
+          # Correct them after the first run.
           resources:
-            requests: { cpu: "8", memory: 48Gi, nvidia.com/gpu: "1" }
-            limits: { cpu: "16", memory: 64Gi, nvidia.com/gpu: "1" }
-          volumeMounts:
-            - { name: data, mountPath: /data }
-            - { name: shm, mountPath: /dev/shm }
-      volumes:
-        - name: data
-          persistentVolumeClaim: { claimName: <PVC> }
-        - name: shm
-          emptyDir: { medium: Memory, sizeLimit: 16Gi }
+            requests: { cpu: "4", memory: 16Gi, ephemeral-storage: 50Gi, nvidia.com/gpu: "1" }
+            limits: { cpu: "4", memory: 19Gi, ephemeral-storage: 60Gi, nvidia.com/gpu: "1" }

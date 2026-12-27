@@ -16,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[2]
 METATRON = "data/pretrained_models/metatron/G1/inference_last.ckpt"
 MOTION = "data/motion_for_trackers/g1_random_subset_tiny.pt"
 
